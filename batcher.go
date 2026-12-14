@@ -52,9 +52,17 @@ func NewCheckUpdateBatcher(config BatcherConfig) *CheckUpdateBatcher {
 	}
 }
 
-// Add queues a check update for batching.
+// Add queues a check update for batching and, if that fills the batch, flushes
+// it before returning.
 func (b *CheckUpdateBatcher) Add(check *api.HealthCheck, status, output, oldStatus, oldOutput string) {
+	b.processUpdates(b.queue(check, status, output, oldStatus, oldOutput))
+}
+
+// queue adds a check update to the pending batch. If that fills the batch, the
+// batch is drained and returned, and the caller must pass it to processUpdates.
+func (b *CheckUpdateBatcher) queue(check *api.HealthCheck, status, output, oldStatus, oldOutput string) []*pendingCheckUpdate {
 	b.pendingUpdatesMu.Lock()
+	defer b.pendingUpdatesMu.Unlock()
 
 	// Create a unique key for this check
 	checkKey := makeCheckKey(check.Node, string(check.CheckID))
@@ -73,10 +81,7 @@ func (b *CheckUpdateBatcher) Add(check *api.HealthCheck, status, output, oldStat
 	// Flush immediately if we've reached the max batch size
 	if len(b.pendingUpdates) >= b.maxBatchSize {
 		b.logger.Debug("Batch size limit reached, flushing immediately", "batchSize", len(b.pendingUpdates))
-		updates := b.drainLocked()
-		b.pendingUpdatesMu.Unlock()
-		b.processUpdates(updates)
-		return
+		return b.drainLocked()
 	}
 
 	// Start timer only if not already running
@@ -86,7 +91,7 @@ func (b *CheckUpdateBatcher) Add(check *api.HealthCheck, status, output, oldStat
 		b.logger.Trace("Started batch flush timer", "interval", b.flushInterval)
 	}
 
-	b.pendingUpdatesMu.Unlock()
+	return nil
 }
 
 // Flush flushes all pending check updates.

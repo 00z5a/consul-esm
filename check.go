@@ -506,7 +506,12 @@ func (c *CheckRunner) UpdateCheck(checkID structs.CheckID, status, output string
 	}
 
 	check.mu.Lock()
-	defer check.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			check.mu.Unlock()
+		}
+	}()
 
 	// Do nothing if update is idempotent
 	if check.Status == status && check.Output == output {
@@ -583,6 +588,17 @@ func (c *CheckRunner) UpdateCheck(checkID structs.CheckID, status, output string
 		check.Output = output
 	}
 
+	if batcher := c.batcher; batcher != nil {
+		// Queue while holding check.mu, so updates reach the batcher in the
+		// order the local state changed, but flush only after releasing it: a
+		// failed flush reverts this check through revertCheckState, which
+		// takes check.mu again.
+		due := batcher.queue(&check.HealthCheck, status, output, oldStatus, oldOutput)
+		check.mu.Unlock()
+		locked = false
+		batcher.processUpdates(due)
+		return
+	}
 	c.handleCheckUpdate(&check.HealthCheck, status, output, oldStatus, oldOutput)
 }
 
