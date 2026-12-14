@@ -814,7 +814,7 @@ func (c *CheckRunner) executeBatchTransaction(ops api.TxnOps, updates []*pending
 		if staleIndexErrors > 0 {
 			c.logger.Debug("Detected stale index errors in batch, retrying failed operations",
 				"staleErrors", staleIndexErrors, "totalErrors", len(resp.Errors))
-			c.retryFailedBatchOperations(updates, resp.Errors)
+			c.retryFailedBatchOperations(ops, updates, resp.Errors)
 		} else {
 			var errs error
 			for _, e := range resp.Errors {
@@ -838,30 +838,47 @@ func (c *CheckRunner) executeBatchTransaction(ops api.TxnOps, updates []*pending
 	c.logger.Debug("Successfully executed batched check update", "batchSize", len(ops))
 }
 
-// retryFailedBatchOperations retries check updates that failed due to stale index.
-func (c *CheckRunner) retryFailedBatchOperations(updates []*pendingCheckUpdate, errors api.TxnErrors) {
-	// Build a map of failed operation indices
-	failedIndices := make(map[int]string)
+// retryFailedBatchOperations handles a batch in which some operations had a
+// stale index. Consul transactions are atomic, so none of the operations were
+// applied: the ones without an error are sent again, and the stale ones are
+// retried with fresh state. Updates that still cannot be written have their
+// local state reverted, so the next check run sends them again.
+func (c *CheckRunner) retryFailedBatchOperations(ops api.TxnOps, updates []*pendingCheckUpdate, errors api.TxnErrors) {
+	failed := make(map[int]string, len(errors))
 	for _, e := range errors {
-		if strings.Contains(e.What, "index is stale") {
-			failedIndices[e.OpIndex] = e.What
-		}
+		failed[e.OpIndex] = e.What
 	}
 
-	if len(failedIndices) == 0 {
+	var restOps api.TxnOps
+	var restUpdates []*pendingCheckUpdate
+	failedIndices := make(map[int]string)
+	for i, update := range updates {
+		what, isFailed := failed[i]
+		switch {
+		case !isFailed:
+			restOps = append(restOps, ops[i])
+			restUpdates = append(restUpdates, update)
+		case strings.Contains(what, "index is stale"):
+			failedIndices[i] = what
+		default:
+			c.logger.Warn("Error returned from batched txn when updating check status",
+				"node", update.check.Node, "checkID", update.check.CheckID, "error", what)
+			c.revertAllUpdates([]*pendingCheckUpdate{update})
+		}
+	}
+	if len(restOps) == len(ops) {
+		// No error points at an operation, so there is nothing to drop.
+		c.revertAllUpdates(updates)
 		return
 	}
+	// Each round drops at least one operation, so this terminates.
+	c.executeBatchTransaction(restOps, restUpdates)
 
 	c.logger.Debug("Retrying failed batch operations with fresh state", "count", len(failedIndices))
 	metrics.IncrCounter([]string{"check", "txn", "retry"}, float32(len(failedIndices)))
 
 	// Retry each failed update individually with fresh state
 	for idx, errMsg := range failedIndices {
-		if idx >= len(updates) {
-			c.logger.Warn("Invalid error index in transaction response", "index", idx, "updatesCount", len(updates))
-			continue
-		}
-
 		update := updates[idx]
 		c.logger.Trace("Retrying check update", "node", update.check.Node, "checkID", update.check.CheckID, "error", errMsg)
 
@@ -872,6 +889,7 @@ func (c *CheckRunner) retryFailedBatchOperations(updates []*pendingCheckUpdate, 
 		})
 		if err != nil {
 			c.logger.Warn("error retrieving node for retry", "error", err, "node", update.check.Node)
+			c.revertAllUpdates([]*pendingCheckUpdate{update})
 			continue
 		}
 
@@ -914,19 +932,20 @@ func (c *CheckRunner) retryFailedBatchOperations(updates []*pendingCheckUpdate, 
 		ok, retryResp, _, err := c.client.Txn().Txn(ops, queryOpts)
 		if err != nil {
 			c.logger.Warn("error during retry", "error", err, "node", update.check.Node, "checkID", checkID)
+			c.revertAllUpdates([]*pendingCheckUpdate{update})
 			continue
 		}
 
 		if len(retryResp.Errors) > 0 {
 			c.logger.Warn("retry still failed, reverting local state", "node", update.check.Node, "checkID", checkID, "error", retryResp.Errors[0].What)
 			// Revert local state to original so next check execution can retry
-			checkHash := hashCheck(update.check)
-			c.revertCheckState(checkHash, update.oldStatus, update.oldOutput)
+			c.revertAllUpdates([]*pendingCheckUpdate{update})
 			continue
 		}
 
 		if !ok {
 			c.logger.Warn("retry transaction returned not ok", "node", update.check.Node, "checkID", checkID)
+			c.revertAllUpdates([]*pendingCheckUpdate{update})
 			continue
 		}
 

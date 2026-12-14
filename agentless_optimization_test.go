@@ -457,3 +457,89 @@ func TestCheckRunner_SizeFlushRevertNoDeadlock(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckRunner_StaleIndexKeepsRestOfBatch verifies that one stale check in a
+// batch does not drop the other updates: Consul rejects the whole transaction.
+func TestCheckRunner_StaleIndexKeepsRestOfBatch(t *testing.T) {
+	t.Parallel()
+	s, err := NewTestServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	s.WaitForLeader(t)
+
+	client, err := api.NewClient(&api.Config{Address: s.HTTPAddr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := hclog.New(&hclog.LoggerOptions{
+		Name:   "test",
+		Level:  hclog.LevelFromString("INFO"),
+		Output: LOGOUT,
+	})
+
+	register := func(id, output string) {
+		_, err := client.Catalog().Register(&api.CatalogRegistration{
+			Node:    "external",
+			Address: "127.0.0.1",
+			Check: &api.AgentCheck{
+				Node:    "external",
+				CheckID: id,
+				Name:    id,
+				Status:  api.HealthPassing,
+				Output:  output,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := []string{"one", "two", "three"}
+	for _, id := range ids {
+		register(id, "registered")
+	}
+
+	// Long flush interval so the batch is only flushed by the test.
+	runner := NewCheckRunner(logger, client, 0, 0, &tls.Config{}, 0, 0, true, time.Hour)
+	defer runner.Stop()
+
+	checks, _, err := client.Health().Node("external", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Queue updates from the catalog state as a flush would read it, then
+	// change one check before the transaction is sent.
+	var updates []*pendingCheckUpdate
+	var ops api.TxnOps
+	for _, check := range checks {
+		original := *check
+		changed := *check
+		changed.Status = api.HealthCritical
+		changed.Output = "down"
+		ops = append(ops, &api.TxnOp{Check: &api.CheckTxnOp{Verb: api.CheckCAS, Check: changed}})
+		updates = append(updates, &pendingCheckUpdate{
+			check:     &original,
+			status:    api.HealthCritical,
+			output:    "down",
+			oldStatus: api.HealthPassing,
+			oldOutput: "registered",
+		})
+	}
+	register("two", "changed elsewhere")
+
+	runner.executeBatchTransaction(ops, updates)
+
+	checks, _, err = client.Health().Node("external", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != len(ids) {
+		t.Fatalf("got %d checks, want %d", len(checks), len(ids))
+	}
+	for _, check := range checks {
+		if check.Status != api.HealthCritical {
+			t.Errorf("check %s: status %q in the catalog, want %q", check.CheckID, check.Status, api.HealthCritical)
+		}
+	}
+}
